@@ -22,6 +22,7 @@ import type { Clip } from "../shared/model";
 import { useStored } from "./storage";
 import { swipeRelease } from "./swipe";
 import { canWarmNeighbor } from "./media-buffer";
+import { ReelWarmup, attachReel, reelNativePath } from "./reel-stream";
 import { playbackUrl } from "../shared/media";
 import { watchDelta, type Observation, type Reason } from "./preferences";
 export type PlayerHandle = {
@@ -85,6 +86,39 @@ export const Player = forwardRef<PlayerHandle, Props>(function Player(
   const slots = useRef<(HTMLVideoElement | null)[]>([null, null, null, null]);
   const urls = useRef(["", "", "", ""]);
   const activeSlot = useRef(0);
+  const reelCache = useRef(new ReelWarmup());
+  const reel = useRef<{
+    video: HTMLVideoElement;
+    native: string;
+    detach: () => void;
+  } | null>(null);
+  const frameSample = useRef<{ video: HTMLVideoElement; id: number } | null>(
+    null,
+  );
+  const cancelFrameSample = () => {
+    const sample = frameSample.current;
+    if (sample) sample.video.cancelVideoFrameCallback(sample.id);
+    frameSample.current = null;
+  };
+  const cancelReel = () => {
+    reel.current?.detach();
+    reel.current = null;
+  };
+  const networkRestricted = () => {
+    const connection = (
+      navigator as Navigator & {
+        connection?: { saveData?: boolean; effectiveType?: string };
+      }
+    ).connection;
+    return (
+      !!connection?.saveData ||
+      ["slow-2g", "2g", "3g"].includes(connection?.effectiveType || "")
+    );
+  };
+  const eligibleReel = (url: string) =>
+    ReelWarmup.available() && !networkRestricted()
+      ? reelNativePath(url, location.origin)
+      : undefined;
   const [warmReady, setWarmReady] = useState(false);
   const [firstWarmUrl, setFirstWarmUrl] = useState("");
   const firstWarm = preload?.url || "";
@@ -223,6 +257,12 @@ export const Player = forwardRef<PlayerHandle, Props>(function Player(
     beginObservation(c);
     generation.current++;
     setWarmReady(false);
+    const path = !(
+      resumePending.current?.url === c.url && resumePending.current.time > 0
+    )
+      ? eligibleReel(c.url)
+      : undefined;
+    const warm = path && reelCache.current.wasReady(path);
     const cached = urls.current.indexOf(c.url);
     const index =
       cached >= 0
@@ -233,13 +273,17 @@ export const Player = forwardRef<PlayerHandle, Props>(function Player(
     const v = slots.current[index];
     if (!v) return;
     const old = video.current;
+    const oldReel = reel.current?.video;
+    cancelReel();
+    cancelFrameSample();
+    const started = performance.now();
     activeSlot.current = index;
     video.current = v;
     loaded.current = c.url;
     if (old && old !== v) {
       old.pause();
       old.muted = true;
-      if (old.readyState < 2) {
+      if (old === oldReel || old.readyState < 2) {
         // A clip skipped before its first frame isn't worth keeping a live
         // Range request for. History still keeps the clip for an explicit Back.
         const oldIndex = slots.current.indexOf(old);
@@ -248,7 +292,26 @@ export const Player = forwardRef<PlayerHandle, Props>(function Player(
         if (oldIndex >= 0) urls.current[oldIndex] = "";
       }
     }
-    if (urls.current[index] !== c.url) {
+    if (path) {
+      const queued = [
+        path,
+        eligibleReel(firstWarm),
+        eligibleReel(lookahead?.url || ""),
+      ].filter((x): x is string => !!x);
+      reelCache.current.retain(queued);
+      // Do not race an unprepared manifest against native playback. Only use
+      // segments when the starter has already arrived on a prior clip.
+      urls.current[index] = c.url;
+      v.preload = "auto";
+      if (warm) {
+        const detach = attachReel(v, path, reelCache.current.warm(path), () => {
+          if (reel.current?.video === v && loaded.current === c.url)
+            fallbackReel(v.currentTime);
+        });
+        if (detach) reel.current = { video: v, native: path, detach };
+      }
+      if (!reel.current) v.src = playbackUrl(c.url);
+    } else if (urls.current[index] !== c.url) {
       urls.current[index] = c.url;
       v.preload = "auto";
       v.src = playbackUrl(c.url);
@@ -272,6 +335,25 @@ export const Player = forwardRef<PlayerHandle, Props>(function Player(
     setBlocked(false);
     setNeedsSound(false);
     setBuffering(v.readyState < 3);
+    if (typeof v.requestVideoFrameCallback === "function") {
+      const token = generation.current;
+      const id = v.requestVideoFrameCallback((now) => {
+        if (token !== generation.current) return;
+        frameSample.current = null;
+        const method =
+          reel.current?.video === v
+            ? "starter"
+            : cached >= 0
+              ? "native-warm"
+              : "native";
+        const name = "webmtv:first-frame:" + method;
+        // Local diagnostics only. Bounded and free of clip URLs or IDs.
+        if (performance.getEntriesByName(name).length >= 40)
+          performance.clearMeasures(name);
+        performance.measure(name, { start: started, end: now });
+      });
+      frameSample.current = { video: v, id };
+    }
   };
   useEffect(() => {
     // Retain cached neighbors, but never download an uncached previous clip.
@@ -280,17 +362,32 @@ export const Player = forwardRef<PlayerHandle, Props>(function Player(
     const targets = [
       ...new Set([firstWarm, lookahead?.url, previousClip?.url]),
     ].filter((x): x is string => !!x && x !== loaded.current);
-    const connection = (
-      navigator as Navigator & {
-        connection?: {
-          saveData?: boolean;
-          effectiveType?: string;
-        };
-      }
-    ).connection;
-    const restricted =
-      !!connection?.saveData ||
-      ["slow-2g", "2g", "3g"].includes(connection?.effectiveType || "");
+    const restricted = networkRestricted();
+    const activeReel = reel.current?.native;
+    const reelLead = eligibleReel(firstWarm);
+    const reelAhead = eligibleReel(lookahead?.url || "");
+    reelCache.current.retain(
+      [
+        activeReel,
+        reelLead &&
+        wantPlay &&
+        (warmReady || reelCache.current.wasReady(reelLead))
+          ? reelLead
+          : undefined,
+        reelAhead &&
+        wantPlay &&
+        (warmReady || reelCache.current.wasReady(reelAhead))
+          ? reelAhead
+          : undefined,
+      ].filter((x): x is string => !!x),
+    );
+    const warmReel = (path: string) => {
+      if (reelCache.current.requested(path)) return;
+      void reelCache.current
+        .warm(path)
+        .then(() => setFirstWarmUrl(path))
+        .catch(() => {});
+    };
     const standby = (url: string) => {
       if (
         !url ||
@@ -302,6 +399,7 @@ export const Player = forwardRef<PlayerHandle, Props>(function Player(
         return false;
       if (url === firstWarm) return true;
       if (restricted || url !== lookahead?.url) return false;
+      if (reelLead) return reelCache.current.wasReady(reelLead);
       const lead = slots.current[urls.current.indexOf(firstWarm)];
       return !!lead && lead.readyState >= 3;
     };
@@ -315,6 +413,11 @@ export const Player = forwardRef<PlayerHandle, Props>(function Player(
     for (const url of targets) {
       if (urls.current.includes(url)) continue;
       if (!standby(url)) continue;
+      const packaged = eligibleReel(url);
+      if (packaged) {
+        warmReel(packaged);
+        continue;
+      }
       const index = [0, 1, 2, 3].find((i) => !reserved.has(i));
       if (index === undefined) break;
       const v = slots.current[index];
@@ -350,6 +453,27 @@ export const Player = forwardRef<PlayerHandle, Props>(function Player(
     return () =>
       document.removeEventListener("visibilitychange", updateWarmReady);
   }, []);
+  const fallbackReel = (time = 0) => {
+    const active = reel.current;
+    if (!active) return;
+    cancelReel();
+    if (time > 0) resumePending.current = { url: loaded.current, time };
+    active.video.src = active.native;
+    setBuffering(true);
+    if (wanted.current) attempt();
+  };
+  const seek = (time: number) => {
+    const v = video.current;
+    if (!v) return;
+    if (
+      reel.current?.video === v &&
+      !Array.from({ length: v.buffered.length }, (_, i) => i).some(
+        (i) => v.buffered.start(i) <= time && time <= v.buffered.end(i),
+      )
+    ) {
+      fallbackReel(time);
+    } else v.currentTime = time;
+  };
   const attempt = () => {
     const v = video.current;
     if (!v || !loaded.current) return;
@@ -382,6 +506,10 @@ export const Player = forwardRef<PlayerHandle, Props>(function Player(
             }
           }
         } else {
+          if (reel.current?.video === v) {
+            fallbackReel(v.currentTime);
+            return;
+          }
           setBuffering(false);
           feedback("error");
           handlers.current.onError();
@@ -424,6 +552,9 @@ export const Player = forwardRef<PlayerHandle, Props>(function Player(
       if (wanted.current) attempt();
     } else {
       resetMotion();
+      cancelReel();
+      cancelFrameSample();
+      reelCache.current.retain([]);
       // No selected clip means no audible or pending media, including old slots.
       generation.current++;
       loaded.current = "";
@@ -457,6 +588,9 @@ export const Player = forwardRef<PlayerHandle, Props>(function Player(
   useEffect(
     () => () => {
       wanted.current = false;
+      cancelReel();
+      cancelFrameSample();
+      reelCache.current.retain([]);
       video.current?.pause();
     },
     [],
@@ -552,8 +686,7 @@ export const Player = forwardRef<PlayerHandle, Props>(function Player(
       [
         "seekto",
         (d) => {
-          if (video.current && d.seekTime !== undefined)
-            video.current.currentTime = d.seekTime;
+          if (video.current && d.seekTime !== undefined) seek(d.seekTime);
         },
       ],
     ];
@@ -702,6 +835,15 @@ export const Player = forwardRef<PlayerHandle, Props>(function Player(
               if (index !== activeSlot.current) return;
               setBuffering(true);
               setWarmReady(false);
+              reelCache.current.retain(
+                [
+                  reel.current?.native,
+                  eligibleReel(firstWarm),
+                  eligibleReel(lookahead?.url || ""),
+                ].filter(
+                  (p): p is string => !!p && reelCache.current.wasReady(p),
+                ),
+              );
               // Abort an unfinished speculative request when playback starves.
               for (let i = 0; i < slots.current.length; i++) {
                 const neighbor = slots.current[i];
@@ -805,6 +947,10 @@ export const Player = forwardRef<PlayerHandle, Props>(function Player(
                 return;
               }
               if (clip && loaded.current === clip.url) {
+                if (reel.current?.video === video.current) {
+                  fallbackReel(video.current?.currentTime);
+                  return;
+                }
                 setBuffering(false);
                 feedback("error");
                 handlers.current.onError();
@@ -881,8 +1027,7 @@ export const Player = forwardRef<PlayerHandle, Props>(function Player(
           value={Math.min(time, duration || 1)}
           disabled={!clip}
           onChange={(e) => {
-            if (video.current)
-              video.current.currentTime = Number(e.target.value);
+            if (video.current) seek(Number(e.target.value));
           }}
         />
         <div className="transport">
