@@ -910,7 +910,11 @@ export const Player = forwardRef<PlayerHandle, Props>(function Player(
             onLoadedMetadata={() => {
               if (index !== activeSlot.current) return;
               const v = video.current;
-              setDuration(v?.duration || 0);
+              setDuration(
+                reel.current?.video === v && clip && clip.duration > 0
+                  ? clip.duration
+                  : v?.duration || 0,
+              );
               const restore = resumePending.current;
               if (
                 v &&
