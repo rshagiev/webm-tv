@@ -48,6 +48,10 @@ History and its selected position update together through `src/playback-history.
 
 When no clip is selected, Player invalidates pending playback promises and pauses, mutes and clears every video slot. Tests cover batched advances, history rollover, branching, resets and bounds. Mobile-size browser checks exercise repeated swipes and rapid keyboard advances; physical iPhone reproduction remains unverified.
 
+## Swipe handoff
+The player warms at most one new neighbor once the active clip is playing and has at least 1.25 seconds ahead, or is buffered to its end. It still drops an unfinished speculative fetch when the active clip stalls. A freshly warmed video at time zero is promoted without seeking.
+Pointer motion only changes a CSS transform. On release the paused, muted outgoing video keeps its actual layer during the transition; the old canvas pixel copy is gone. The slot is reserved until the transition ends. Reduced-motion mode skips the animated handoff. Source resets still clear all slots immediately.
+
 ## Shared crawl queue
 
 `server/crawl-queue.ts` schedules full-thread reads independently of video counts in the opening post. Each board alternates never-read threads with due rechecks, ordered by discovery/read age. Catalog updates preserve the last successful read time and mark changed threads stale instead of resetting their history. Changed threads become eligible after one minute; unchanged threads after fifteen minutes. These are minimum intervals, not completion deadlines.

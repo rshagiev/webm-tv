@@ -136,81 +136,74 @@ export const Player = forwardRef<PlayerHandle, Props>(function Player(
       height: number;
     } | null>(null),
     suppressClick = useRef(0);
-  const [drag, setDrag] = useState(0);
-  const [settling, setSettling] = useState(false);
-  const [leaving, setLeaving] = useState<number | null>(null);
-  const motionLock = useRef(false);
-  const motionTimer = useRef<ReturnType<typeof setTimeout> | undefined>(
+  const swipePage = useRef<HTMLDivElement>(null);
+  const drag = useRef(0);
+  const [departure, setDeparture] = useState<{
+    slot: number;
+    url: string;
+    direction: number;
+  } | null>(null);
+  const animate = useRef(0);
+  const lockTimer = useRef<ReturnType<typeof setTimeout> | undefined>(
     undefined,
   );
-  const snapshot = useRef<HTMLCanvasElement>(null);
-  const motionFrame = useRef(0);
+  const motionLock = useRef(false);
+
+  const positionPage = (y: number, animateMove = false) => {
+    const page = swipePage.current;
+    drag.current = y;
+    if (!page) return;
+    page.style.transition = animateMove
+      ? "transform 125ms cubic-bezier(.22,.75,.2,1)"
+      : "";
+    page.style.setProperty("--swipe-y", `${y}px`);
+  };
+  const resetMotion = () => {
+    clearTimeout(lockTimer.current);
+    cancelAnimationFrame(animate.current);
+    motionLock.current = false;
+    positionPage(0);
+    setDeparture(null);
+  };
   useEffect(
     () => () => {
-      clearTimeout(motionTimer.current);
-      cancelAnimationFrame(motionFrame.current);
+      clearTimeout(lockTimer.current);
+      cancelAnimationFrame(animate.current);
     },
     [],
   );
-  const settle = (
-    direction: "next" | "previous" | null,
-    offset: number,
-    height: number,
-  ) => {
-    suppressClick.current = Date.now() + 250;
-    motionLock.current = true;
-    if (!direction) {
-      setSettling(true);
-      setDrag(0);
-    } else {
-      // Keep the departing frame while the buffered neighbor starts.
-      const canvas = snapshot.current,
-        v = video.current;
-      if (canvas && v) {
-        canvas.width = Math.round(frame.current?.clientWidth || 390);
-        canvas.height = Math.round(height);
-        const ctx = canvas.getContext("2d");
-        if (ctx) {
-          ctx.fillStyle = "#080a0c";
-          ctx.fillRect(0, 0, canvas.width, canvas.height);
-          if (v.videoWidth && v.videoHeight) {
-            const scale = Math.min(
-              canvas.width / v.videoWidth,
-              canvas.height / v.videoHeight,
-            );
-            try {
-              ctx.drawImage(
-                v,
-                (canvas.width - v.videoWidth * scale) / 2,
-                (canvas.height - v.videoHeight * scale) / 2,
-                v.videoWidth * scale,
-                v.videoHeight * scale,
-              );
-            } catch {}
-          }
-        }
-      }
-      const sign = direction === "next" ? -1 : 1;
-      setSettling(false);
-      setLeaving(offset);
-      setDrag(offset - sign * height);
-      if (direction === "next") next();
-      else previous();
-      motionFrame.current = requestAnimationFrame(() => {
-        motionFrame.current = requestAnimationFrame(() => {
-          setSettling(true);
-          setLeaving(sign * height);
-          setDrag(0);
-        });
-      });
+
+  const settle = (direction: "next" | "previous" | null, height: number) => {
+    suppressClick.current = Date.now() + 210;
+    cancelAnimationFrame(animate.current);
+    clearTimeout(lockTimer.current);
+    const old = activeSlot.current;
+    const outgoingUrl = loaded.current;
+    const offset = drag.current;
+    if (direction === "next") next();
+    else if (direction === "previous") previous();
+
+    // The old slot is already paused and muted by setSource. Move its actual
+    // video layer out rather than synchronously reading decoded pixels to canvas.
+    const sign = direction === "next" ? -1 : 1;
+    const switched = old !== activeSlot.current && !!outgoingUrl;
+    const reduceMotion = matchMedia("(prefers-reduced-motion: reduce)").matches;
+    if (reduceMotion) {
+      resetMotion();
+      return;
     }
-    clearTimeout(motionTimer.current);
-    motionTimer.current = setTimeout(() => {
-      setSettling(false);
-      setLeaving(null);
-      setDrag(0);
-      motionLock.current = false;
-    }, 220);
+    if (!switched && !offset) return;
+    motionLock.current = true;
+    if (switched) {
+      setDeparture({ slot: old, url: outgoingUrl, direction: sign });
+      positionPage(offset - sign * height);
+      animate.current = requestAnimationFrame(() => {
+        animate.current = requestAnimationFrame(() => positionPage(0, true));
+      });
+    } else {
+      positionPage(0, true);
+    }
+    lockTimer.current = setTimeout(resetMotion, switched ? 165 : 128);
   };
   const [expanded, setExpanded] = useState(false);
   const setSource = (c: Clip) => {
@@ -242,9 +235,13 @@ export const Player = forwardRef<PlayerHandle, Props>(function Player(
       v.src = playbackUrl(c.url);
     } else {
       if (v.error) v.load();
-      try {
-        v.currentTime = 0;
-      } catch {}
+      // Don't seek a preloaded first frame at zero: WebKit can discard its
+      // ready state and ask for another range after an unnecessary seek.
+      if (v.currentTime > 0) {
+        try {
+          v.currentTime = 0;
+        } catch {}
+      }
     }
     v.preload = "auto";
     v.muted = volume === 0;
@@ -264,6 +261,8 @@ export const Player = forwardRef<PlayerHandle, Props>(function Player(
       (x): x is string => !!x && x !== loaded.current,
     );
     const reserved = new Set([activeSlot.current]);
+    if (departure && urls.current[departure.slot] === departure.url)
+      reserved.add(departure.slot);
     for (const url of targets) {
       const index = urls.current.indexOf(url);
       if (index >= 0) reserved.add(index);
@@ -298,7 +297,14 @@ export const Player = forwardRef<PlayerHandle, Props>(function Player(
         urls.current[i] = "";
       }
     setSlotView({ active: activeSlot.current, urls: [...urls.current] });
-  }, [clip?.url, preload?.url, previousClip?.url, warmReady, wantPlay]);
+  }, [
+    clip?.url,
+    preload?.url,
+    previousClip?.url,
+    warmReady,
+    wantPlay,
+    departure,
+  ]);
   useEffect(() => {
     document.addEventListener("visibilitychange", updateWarmReady);
     return () =>
@@ -377,6 +383,7 @@ export const Player = forwardRef<PlayerHandle, Props>(function Player(
       setSource(clip);
       if (wanted.current) attempt();
     } else {
+      resetMotion();
       // No selected clip means no audible or pending media, including old slots.
       generation.current++;
       loaded.current = "";
@@ -528,6 +535,10 @@ export const Player = forwardRef<PlayerHandle, Props>(function Player(
     Number.isFinite(n)
       ? `${Math.floor(n / 60)}:${String(Math.floor(n % 60)).padStart(2, "0")}`
       : "0:00";
+  const outgoingSlot =
+    departure && departure.url === slotView.urls[departure.slot]
+      ? departure.slot
+      : -1;
   return (
     <div
       className={`player ${expanded ? "is-expanded" : ""} ${paused ? "is-paused" : "is-playing"} ${clip ? "has-video" : ""}`}
@@ -547,7 +558,7 @@ export const Player = forwardRef<PlayerHandle, Props>(function Player(
           at: Date.now(),
           height: e.currentTarget.clientHeight,
         };
-        setSettling(false);
+        positionPage(0);
         e.currentTarget.setPointerCapture(e.pointerId);
       }}
       onPointerMove={(e) => {
@@ -557,14 +568,15 @@ export const Player = forwardRef<PlayerHandle, Props>(function Player(
           dx = e.clientX - g.x;
         if (Math.abs(dy) > Math.abs(dx)) {
           const available = dy < 0 ? !!preload : canPrevious;
-          setDrag(
+          positionPage(
             available ? Math.max(-g.height, Math.min(g.height, dy)) : dy * 0.18,
           );
         }
       }}
       onPointerCancel={() => {
+        if (!gesture.current) return;
         gesture.current = null;
-        settle(null, 0, 0);
+        settle(null, 0);
       }}
       onPointerUp={(e) => {
         const g = gesture.current;
@@ -573,7 +585,7 @@ export const Player = forwardRef<PlayerHandle, Props>(function Player(
         const dy = e.clientY - g.y,
           dx = e.clientX - g.x;
         if (Math.abs(dy) < 8 && Math.abs(dx) < 8) {
-          setDrag(0);
+          positionPage(0);
           return;
         }
         const direction = swipeRelease(dx, dy, Date.now() - g.at, g.height);
@@ -583,7 +595,6 @@ export const Player = forwardRef<PlayerHandle, Props>(function Player(
             (direction === "previous" && !canPrevious)
             ? null
             : direction,
-          drag,
           g.height,
         );
       }}
@@ -593,28 +604,7 @@ export const Player = forwardRef<PlayerHandle, Props>(function Player(
         if (clip) toggle();
       }}
     >
-      <canvas
-        ref={snapshot}
-        className="swipe-departure"
-        aria-hidden="true"
-        style={{
-          visibility: leaving === null ? "hidden" : "visible",
-          transform: `translate3d(0,${leaving || 0}px,0)`,
-          transition: settling
-            ? "transform 170ms cubic-bezier(.22,.75,.2,1)"
-            : "none",
-        }}
-      />
-      <div
-        className="swipe-page"
-        data-testid="swipe-page"
-        style={{
-          transform: `translate3d(0,${drag}px,0)`,
-          transition: settling
-            ? "transform 170ms cubic-bezier(.22,.75,.2,1)"
-            : "none",
-        }}
-      >
+      <div className="swipe-page" data-testid="swipe-page" ref={swipePage}>
         {[0, 1, 2].map((index) => (
           <video
             key={index}
@@ -638,6 +628,7 @@ export const Player = forwardRef<PlayerHandle, Props>(function Player(
               visibility:
                 clip &&
                 (slotView.active === index ||
+                  outgoingSlot === index ||
                   slotView.urls[index] === preload?.url ||
                   slotView.urls[index] === previousClip?.url)
                   ? "visible"
@@ -645,9 +636,11 @@ export const Player = forwardRef<PlayerHandle, Props>(function Player(
               transform:
                 slotView.active === index
                   ? "translateY(0)"
-                  : slotView.urls[index] === previousClip?.url
-                    ? "translateY(-100%)"
-                    : "translateY(100%)",
+                  : outgoingSlot === index && departure
+                    ? `translateY(${departure.direction * 100}%)`
+                    : slotView.urls[index] === previousClip?.url
+                      ? "translateY(-100%)"
+                      : "translateY(100%)",
             }}
             onPlay={() => {
               if (index !== activeSlot.current) return;
@@ -683,7 +676,10 @@ export const Player = forwardRef<PlayerHandle, Props>(function Player(
               }
             }}
             onCanPlay={() => {
-              if (index === activeSlot.current) setBuffering(false);
+              if (index === activeSlot.current) {
+                setBuffering(false);
+                updateWarmReady();
+              }
             }}
             onProgress={() => {
               if (index === activeSlot.current) updateWarmReady();

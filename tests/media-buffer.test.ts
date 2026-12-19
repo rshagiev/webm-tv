@@ -15,8 +15,8 @@ const media = (ranges: number[][], overrides = {}) => ({
   ...overrides,
 });
 test("preload protects playback and accepts a fully buffered short clip", () => {
-  assert.equal(canWarmNeighbor(media([[0, 12]]), true, true), false);
-  assert.equal(canWarmNeighbor(media([[0, 14]]), true, true), true);
+  assert.equal(canWarmNeighbor(media([[0, 11]]), true, true), false);
+  assert.equal(canWarmNeighbor(media([[0, 11.25]]), true, true), true);
   assert.equal(
     canWarmNeighbor(
       media([[0, 2]], { currentTime: 0, duration: 2 }),
