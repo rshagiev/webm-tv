@@ -44,10 +44,86 @@ const isVideo = (r: Response) =>
     r.headers.get("content-type") || "",
   );
 
+type DirectMedia = { until: number; url?: string };
+type DirectProbe = {
+  controller: AbortController;
+  promise: Promise<DirectMedia>;
+  waiters: number;
+};
+
+// Only the credential-free HEAD can be shared. Each caller still owns its
+// admission slot, timeout and (if needed) authenticated range request.
+function waitForProbe(probe: DirectProbe, signal: AbortSignal) {
+  return new Promise<DirectMedia>((resolve, reject) => {
+    const onAbort = () => reject(signal.reason);
+    if (signal.aborted) {
+      onAbort();
+      return;
+    }
+    signal.addEventListener("abort", onAbort, { once: true });
+    const clean = () => signal.removeEventListener("abort", onAbort);
+    probe.promise.then(
+      (value) => {
+        clean();
+        resolve(value);
+      },
+      (error: unknown) => {
+        clean();
+        reject(error);
+      },
+    );
+  });
+}
+
 export function registerMedia(app: FastifyInstance) {
   let active = 0;
   const clients = new Map<string, number>();
-  const direct = new Map<string, { until: number; url?: string }>();
+  const direct = new Map<string, DirectMedia>();
+  const probes = new Map<string, DirectProbe>();
+  async function resolveDirect(path: string, signal: AbortSignal) {
+    signal.throwIfAborted();
+    const cached = direct.get(path);
+    if (cached && cached.until > Date.now()) return cached;
+    let probe = probes.get(path);
+    if (!probe) {
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), 15_000);
+      const promise = (async () => {
+        try {
+          const anonymous = await sourceMedia(
+            path,
+            "HEAD",
+            {},
+            controller.signal,
+          );
+          const entry = {
+            until: Date.now() + 300_000,
+            url: isVideo(anonymous.response) ? anonymous.url : undefined,
+          };
+          await anonymous.response.body?.cancel();
+          controller.signal.throwIfAborted();
+          direct.delete(path);
+          if (direct.size >= 2048) direct.delete(direct.keys().next().value!);
+          direct.set(path, entry);
+          return entry;
+        } finally {
+          clearTimeout(timer);
+          if (probes.get(path)?.controller === controller) probes.delete(path);
+        }
+      })();
+      probe = { controller, promise, waiters: 0 };
+      probes.set(path, probe);
+    }
+    probe.waiters++;
+    try {
+      return await waitForProbe(probe, signal);
+    } finally {
+      if (--probe.waiters === 0 && probes.get(path) === probe) {
+        probes.delete(path);
+        probe.controller.abort();
+      }
+    }
+  }
   app.route<{ Params: { "*": string } }>({
     method: ["GET", "HEAD"],
     url: "/api/media/*",
@@ -84,22 +160,8 @@ export function registerMedia(app: FastifyInstance) {
       const timer = setTimeout(abort, 15_000);
       let response: Response | undefined;
       try {
-        let cached = direct.get(path);
-        if (!cached || cached.until < Date.now()) {
-          const anonymous = await sourceMedia(
-            path,
-            "HEAD",
-            {},
-            controller.signal,
-          );
-          cached = {
-            until: Date.now() + 300_000,
-            url: isVideo(anonymous.response) ? anonymous.url : undefined,
-          };
-          await anonymous.response.body?.cancel();
-          if (direct.size >= 2048) direct.delete(direct.keys().next().value!);
-          direct.set(path, cached);
-        }
+        const cached = await resolveDirect(path, controller.signal);
+        controller.signal.throwIfAborted();
         if (cached.url)
           return reply
             .header("Cache-Control", "private, no-store")
