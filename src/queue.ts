@@ -32,6 +32,37 @@ export function chooseClip(
   const group = threads.get(selected);
   return group?.[Math.floor(Math.random() * group.length)];
 }
+/** Preserve the committed warm order, while never reserving the same clip twice. */
+export function fillLookahead(
+  queue: Clip[],
+  current: Clip | undefined,
+  usable: (clip: Clip) => boolean,
+  pick: (previous: Clip | undefined, reserved: Clip[]) => Clip | undefined,
+): Clip[] {
+  const valid: Clip[] = [];
+  const reserved = current ? [current] : [];
+  const add = (clip: Clip) => {
+    if (
+      !usable(clip) ||
+      reserved.some((c) => c.id === clip.id || c.url === clip.url)
+    )
+      return false;
+    valid.push(clip);
+    reserved.push(clip);
+    return true;
+  };
+  for (const clip of queue) {
+    if (valid.length === 2) break;
+    add(clip);
+  }
+  while (valid.length < 2) {
+    const next = pick(valid.at(-1) ?? current, reserved);
+    if (!next || !add(next)) break;
+  }
+  return valid.length === queue.length && valid.every((c, i) => c === queue[i])
+    ? queue
+    : valid;
+}
 export function ignoreHotkey(target: EventTarget | null) {
   return (
     target instanceof HTMLElement &&

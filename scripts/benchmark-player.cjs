@@ -1,7 +1,7 @@
 const [baselineDist, candidateDist, clipPath] = process.argv.slice(2, 5);
 if (!baselineDist || !candidateDist || !clipPath) {
   console.error(
-    "Usage: node scripts/benchmark-player.cjs BASELINE_DIST CANDIDATE_DIST TEST_MP4 [--mute] [--wide]",
+    "Usage: node scripts/benchmark-player.cjs BASELINE_DIST CANDIDATE_DIST TEST_MP4 [--mute] [--wide] [--rapid]",
   );
   process.exit(2);
 }
@@ -129,7 +129,7 @@ async function main() {
                 if (args[0] instanceof HTMLVideoElement) window.draws++;
                 return origDraw.apply(this, args);
               };
-              window.nextTouch = async (dir) => {
+              window.nextTouch = async (dir, wait = true) => {
                 const player = document.querySelector(
                     "[data-testid=player-surface]",
                   ),
@@ -160,6 +160,7 @@ async function main() {
                 const v = window.ap();
                 if (v === prev || v.getAttribute("src") === src)
                   throw Error("gesture did not switch: " + src);
+                if (!wait) return;
                 const first = await new Promise((ok, no) => {
                   const timer = setTimeout(
                     () =>
@@ -201,10 +202,21 @@ async function main() {
               );
               throw e;
             });
-          await p.waitForTimeout(1000);
-          const wait = await p.evaluate(() => window.nextTouch(-1));
-          results.push(Math.round(wait));
-          await p.waitForTimeout(850);
+          const rapid = process.argv.includes("--rapid");
+          await p.waitForTimeout(rapid ? 3400 : 1000);
+          const warm = await p
+            .locator('video[aria-hidden="true"]')
+            .evaluateAll(
+              (videos) =>
+                videos.filter((v) => v.hasAttribute("src") && v.readyState >= 3)
+                  .length,
+            );
+          const wait = await p.evaluate(
+            (rapid) => window.nextTouch(-1, !rapid),
+            rapid,
+          );
+          if (!rapid) results.push(Math.round(wait));
+          await p.waitForTimeout(rapid ? 185 : 850);
           const second = await p.evaluate(() => window.nextTouch(-1));
           results.push(Math.round(second));
           await p.waitForTimeout(240);
@@ -215,7 +227,8 @@ async function main() {
             variant: i ? "after" : "before",
             mode,
             run,
-            first: wait.toFixed(1),
+            first: wait?.toFixed(1),
+            warm,
             second: second.toFixed(1),
             canvas: await p.evaluate(() => window.draws),
           });
@@ -228,7 +241,9 @@ async function main() {
           "shallow",
           mode,
           "median",
-          (results[2] + results[3]) / 2,
+          (results[Math.floor((results.length - 1) / 2)] +
+            results[Math.floor(results.length / 2)]) /
+            2,
           "samples",
           results,
         );

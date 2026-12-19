@@ -36,6 +36,7 @@ type Props = {
   resume?: { url: string; time: number };
   clip?: Clip;
   preload?: Clip;
+  lookahead?: Clip;
   previousClip?: Clip;
   wantPlay: boolean;
   stopAtEnd?: boolean;
@@ -58,6 +59,7 @@ export const Player = forwardRef<PlayerHandle, Props>(function Player(
     clip,
     resume,
     preload,
+    lookahead,
     previousClip,
     wantPlay,
     stopAtEnd = false,
@@ -80,15 +82,20 @@ export const Player = forwardRef<PlayerHandle, Props>(function Player(
   const resumePending = useRef(resume);
   const video = useRef<HTMLVideoElement>(null),
     frame = useRef<HTMLDivElement>(null);
-  const slots = useRef<(HTMLVideoElement | null)[]>([null, null, null]);
-  const urls = useRef(["", "", ""]);
+  const slots = useRef<(HTMLVideoElement | null)[]>([null, null, null, null]);
+  const urls = useRef(["", "", "", ""]);
   const activeSlot = useRef(0);
   const [warmReady, setWarmReady] = useState(false);
+  const [firstWarmUrl, setFirstWarmUrl] = useState("");
+  const firstWarm = preload?.url || "";
   const updateWarmReady = () => {
     const v = video.current;
     setWarmReady(!!v && canWarmNeighbor(v, !document.hidden, wanted.current));
   };
-  const [slotView, setSlotView] = useState({ active: 0, urls: ["", "", ""] });
+  const [slotView, setSlotView] = useState({
+    active: 0,
+    urls: ["", "", "", ""],
+  });
   const observation = useRef<{
     clip?: Clip;
     watched: number;
@@ -195,7 +202,11 @@ export const Player = forwardRef<PlayerHandle, Props>(function Player(
     if (!switched && !offset) return;
     motionLock.current = true;
     if (switched) {
-      setDeparture({ slot: old, url: outgoingUrl, direction: sign });
+      setDeparture(
+        urls.current[old] === outgoingUrl
+          ? { slot: old, url: outgoingUrl, direction: sign }
+          : null,
+      );
       positionPage(offset - sign * height);
       animate.current = requestAnimationFrame(() => {
         animate.current = requestAnimationFrame(() => positionPage(0, true));
@@ -216,9 +227,9 @@ export const Player = forwardRef<PlayerHandle, Props>(function Player(
     const index =
       cached >= 0
         ? cached
-        : ([0, 1, 2].find(
+        : ([0, 1, 2, 3].find(
             (i) => i !== activeSlot.current && !urls.current[i],
-          ) ?? (activeSlot.current + 1) % 3);
+          ) ?? (activeSlot.current + 1) % 4);
     const v = slots.current[index];
     if (!v) return;
     const old = video.current;
@@ -228,6 +239,14 @@ export const Player = forwardRef<PlayerHandle, Props>(function Player(
     if (old && old !== v) {
       old.pause();
       old.muted = true;
+      if (old.readyState < 2) {
+        // A clip skipped before its first frame isn't worth keeping a live
+        // Range request for. History still keeps the clip for an explicit Back.
+        const oldIndex = slots.current.indexOf(old);
+        old.removeAttribute("src");
+        old.load();
+        if (oldIndex >= 0) urls.current[oldIndex] = "";
+      }
     }
     if (urls.current[index] !== c.url) {
       urls.current[index] = c.url;
@@ -256,10 +275,36 @@ export const Player = forwardRef<PlayerHandle, Props>(function Player(
   };
   useEffect(() => {
     // Retain cached neighbors, but never download an uncached previous clip.
-    // Current playback gets the connection before any speculative next request.
-    const targets = [preload?.url, previousClip?.url].filter(
-      (x): x is string => !!x && x !== loaded.current,
-    );
+    // A second candidate may start only after the first can already play.
+    // Keep at most one speculative startup in flight, plus retained media.
+    const targets = [
+      ...new Set([firstWarm, lookahead?.url, previousClip?.url]),
+    ].filter((x): x is string => !!x && x !== loaded.current);
+    const connection = (
+      navigator as Navigator & {
+        connection?: {
+          saveData?: boolean;
+          effectiveType?: string;
+        };
+      }
+    ).connection;
+    const restricted =
+      !!connection?.saveData ||
+      ["slow-2g", "2g", "3g"].includes(connection?.effectiveType || "");
+    const standby = (url: string) => {
+      if (
+        !url ||
+        !warmReady ||
+        !wantPlay ||
+        !video.current ||
+        !canWarmNeighbor(video.current, !document.hidden, wanted.current)
+      )
+        return false;
+      if (url === firstWarm) return true;
+      if (restricted || url !== lookahead?.url) return false;
+      const lead = slots.current[urls.current.indexOf(firstWarm)];
+      return !!lead && lead.readyState >= 3;
+    };
     const reserved = new Set([activeSlot.current]);
     if (departure && urls.current[departure.slot] === departure.url)
       reserved.add(departure.slot);
@@ -269,15 +314,8 @@ export const Player = forwardRef<PlayerHandle, Props>(function Player(
     }
     for (const url of targets) {
       if (urls.current.includes(url)) continue;
-      if (
-        url !== preload?.url ||
-        !warmReady ||
-        !wantPlay ||
-        !video.current ||
-        !canWarmNeighbor(video.current, !document.hidden, wanted.current)
-      )
-        continue;
-      const index = [0, 1, 2].find((i) => !reserved.has(i));
+      if (!standby(url)) continue;
+      const index = [0, 1, 2, 3].find((i) => !reserved.has(i));
       if (index === undefined) break;
       const v = slots.current[index];
       if (!v) continue;
@@ -289,7 +327,7 @@ export const Player = forwardRef<PlayerHandle, Props>(function Player(
       v.src = playbackUrl(url);
     }
     // Release irrelevant files when a source changes; never fetch an archive.
-    for (let i = 0; i < 3; i++)
+    for (let i = 0; i < slots.current.length; i++)
       if (!reserved.has(i) && urls.current[i]) {
         slots.current[i]?.pause();
         slots.current[i]?.removeAttribute("src");
@@ -299,7 +337,9 @@ export const Player = forwardRef<PlayerHandle, Props>(function Player(
     setSlotView({ active: activeSlot.current, urls: [...urls.current] });
   }, [
     clip?.url,
-    preload?.url,
+    firstWarm,
+    firstWarmUrl,
+    lookahead?.url,
     previousClip?.url,
     warmReady,
     wantPlay,
@@ -394,8 +434,8 @@ export const Player = forwardRef<PlayerHandle, Props>(function Player(
         v.removeAttribute("src");
         v.load();
       }
-      urls.current = ["", "", ""];
-      setSlotView({ active: activeSlot.current, urls: ["", "", ""] });
+      urls.current = ["", "", "", ""];
+      setSlotView({ active: activeSlot.current, urls: ["", "", "", ""] });
       setTime(0);
       setDuration(0);
       setPaused(true);
@@ -605,7 +645,7 @@ export const Player = forwardRef<PlayerHandle, Props>(function Player(
       }}
     >
       <div className="swipe-page" data-testid="swipe-page" ref={swipePage}>
-        {[0, 1, 2].map((index) => (
+        {[0, 1, 2, 3].map((index) => (
           <video
             key={index}
             ref={(node) => {
@@ -615,7 +655,9 @@ export const Player = forwardRef<PlayerHandle, Props>(function Player(
             playsInline
             preload={
               slotView.active === index ||
-              (warmReady && wantPlay && slotView.urls[index] === preload?.url)
+              (!!slotView.urls[index] &&
+                (slotView.urls[index] === firstWarm ||
+                  slotView.urls[index] === lookahead?.url))
                 ? "auto"
                 : "metadata"
             }
@@ -661,7 +703,7 @@ export const Player = forwardRef<PlayerHandle, Props>(function Player(
               setBuffering(true);
               setWarmReady(false);
               // Abort an unfinished speculative request when playback starves.
-              for (let i = 0; i < 3; i++) {
+              for (let i = 0; i < slots.current.length; i++) {
                 const neighbor = slots.current[i];
                 if (
                   i !== index &&
@@ -679,10 +721,17 @@ export const Player = forwardRef<PlayerHandle, Props>(function Player(
               if (index === activeSlot.current) {
                 setBuffering(false);
                 updateWarmReady();
+              } else if (urls.current[index] === firstWarm) {
+                setFirstWarmUrl(firstWarm);
               }
             }}
             onProgress={() => {
               if (index === activeSlot.current) updateWarmReady();
+              else if (
+                urls.current[index] === firstWarm &&
+                (slots.current[index]?.readyState || 0) >= 3
+              )
+                setFirstWarmUrl(firstWarm);
             }}
             onTimeUpdate={() => {
               if (index !== activeSlot.current) return;
@@ -751,6 +800,8 @@ export const Player = forwardRef<PlayerHandle, Props>(function Player(
               if (index !== activeSlot.current) {
                 if (preload && urls.current[index] === preload.url)
                   onPreloadError(preload);
+                else if (lookahead && urls.current[index] === lookahead.url)
+                  onPreloadError(lookahead);
                 return;
               }
               if (clip && loaded.current === clip.url) {

@@ -1,7 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { VideoLibrary } from "../server/library-state.js";
-import { chooseClip, swipeDirection } from "../src/queue.js";
+import { chooseClip, fillLookahead, swipeDirection } from "../src/queue.js";
 import type { Board, Clip, Topic } from "../shared/model.js";
 const board: Board = {
   id: "test",
@@ -115,4 +115,46 @@ test("duration-filtered tree counts all reply clips, returns matching samples an
   assert.equal(lib.topics("test", 600)[1].videoState, "empty");
   assert.equal(lib.board(board).videoCount, 6);
   assert.equal(lib.data.test.topics["1"].clips.length, 5);
+});
+
+test("forward queue retains the warmed second clip and excludes invalid or duplicate candidates", () => {
+  const b = { ...clip, id: "b", url: clip.url.replace("a.mp4", "b.mp4") };
+  const c = { ...clip, id: "c", url: clip.url.replace("a.mp4", "c.mp4") };
+  const d = { ...clip, id: "d", url: clip.url.replace("a.mp4", "d.mp4") };
+  const pool = [clip, b, c, d];
+  const pick = (_: Clip | undefined, reserved: Clip[]) =>
+    pool.find((candidate) => !reserved.includes(candidate));
+  const initial = fillLookahead([], clip, () => true, pick);
+  assert.deepEqual(initial, [b, c]);
+  assert.equal(
+    fillLookahead(initial, clip, () => true, pick),
+    initial,
+  );
+  assert.deepEqual(
+    fillLookahead(
+      initial.slice(1),
+      b,
+      (x) => x !== clip,
+      (_, reserved) => pool.find((x) => x !== clip && !reserved.includes(x)),
+    ),
+    [c, d],
+  );
+  assert.deepEqual(
+    fillLookahead(
+      [b, c],
+      clip,
+      (x) => x !== b,
+      (_, reserved) => pool.find((x) => x !== b && !reserved.includes(x)),
+    ),
+    [c, d],
+  );
+  assert.deepEqual(
+    fillLookahead(
+      [{ ...clip, id: "repeated-url" }],
+      clip,
+      () => true,
+      () => undefined,
+    ),
+    [],
+  );
 });

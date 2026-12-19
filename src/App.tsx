@@ -27,7 +27,7 @@ import type { Board, Clip, Collection, Feed, Source } from "../shared/model";
 import { normalizeSources, sourceKey } from "../shared/model";
 import { api } from "./api";
 import { useStored, read, save, resetSettings } from "./storage";
-import { chooseClip, ignoreHotkey } from "./queue";
+import { chooseClip, fillLookahead, ignoreHotkey } from "./queue";
 import { Tree } from "./Tree";
 import { Player, type PlayerHandle } from "./Player";
 import {
@@ -97,7 +97,8 @@ export default function App() {
   const [minimum, setMinimum] = useStored("minimumDuration", 60);
   const playerRef = useRef<PlayerHandle>(null);
   const knownClips = useRef(new Map<string, Clip>());
-  const [prepared, setPrepared] = useState<Clip>();
+  const [preparedQueue, setPrepared] = useState<Clip[]>([]);
+  const [prepared] = preparedQueue;
   const [returnSource, setReturnSource] = useState<{
     selection: Source;
     sources: Source[];
@@ -311,7 +312,7 @@ export default function App() {
     playerRef.current?.feedback("leave");
     setOnlyLong(enabled);
     setMinimum(seconds);
-    setPrepared(undefined);
+    setPrepared([]);
     const keep = clip && matchesDuration(clip, enabled, seconds);
     dispatchHistory({ type: "reset", clip: keep ? clip : undefined });
     if (!keep) {
@@ -607,11 +608,11 @@ export default function App() {
     save("seen", [...seen.current].slice(-10000));
     queueMicrotask(() => wakeRadio.current());
   };
-  const pick = (pool: Clip[], current?: Clip) => {
+  const pick = (pool: Clip[], current?: Clip, reserved: Clip[] = []) => {
     pool = pool.filter(
       (c) => matchesDuration(c, onlyLong, minimum) && allowed(c),
     );
-    const excluded = new Set([...hidden, ...failed.current]);
+    const excluded = new Set([...hidden, ...failed.current, ...reserved.map((c) => c.id)]);
     const fresh = chooseClip(
       pool,
       seen.current,
@@ -637,23 +638,27 @@ export default function App() {
       return;
     }
     markSeen(c);
-    setPrepared(undefined);
+    setPrepared((queue) => (queue[0]?.id === c.id ? queue.slice(1) : []));
     playerRef.current?.start(c);
     dispatchHistory({ type: "append", clip: c });
     setWantPlay(true);
   };
+  const prepareQueue = (queue: Clip[], current?: Clip, blocked?: string) =>
+    fillLookahead(
+      queue,
+      current,
+      (c) =>
+        c.id !== blocked &&
+        matchesDuration(c, onlyLong, minimum) &&
+        clips.some((candidate) => candidate.id === c.id) &&
+        !seen.current.has(c.id) &&
+        !hidden.includes(c.id) &&
+        allowed(c) &&
+        !failed.current.has(c.id),
+      (previous, reserved) => pick(clips, previous, reserved),
+    );
   useEffect(() => {
-    if (
-      prepared &&
-      matchesDuration(prepared, onlyLong, minimum) &&
-      clips.some((c) => c.id === prepared.id) &&
-      !seen.current.has(prepared.id) &&
-      !hidden.includes(prepared.id) &&
-      allowed(prepared) &&
-      !failed.current.has(prepared.id)
-    )
-      return;
-    setPrepared(pick(clips, clip));
+    setPrepared((queue) => prepareQueue(queue, clip));
   }, [clips, clip?.id, hidden, key]);
   const next = () => {
     playerRef.current?.feedback("skip");
@@ -727,7 +732,7 @@ export default function App() {
         : pick(pool);
     setSelection(s);
     setSources(list);
-    setPrepared(undefined);
+    setPrepared([]);
     setClips(pool);
     setFeed(null);
     setStarted(true);
@@ -748,7 +753,7 @@ export default function App() {
     setAdult(v);
     dispatchHistory({ type: "reset" });
     setClips([]);
-    setPrepared(undefined);
+    setPrepared([]);
     playerRef.current?.hold();
     setWantPlay(true);
   };
@@ -801,7 +806,7 @@ export default function App() {
     excludedRef.current = updated;
     setExcludedThreads(updated);
     save("excludedThreads", updated);
-    setPrepared(undefined);
+    setPrepared([]);
     if (clip && !allowed(clip)) playerRef.current?.hold();
     dispatchHistory({ type: "filter", allowed });
     if (
@@ -818,7 +823,7 @@ export default function App() {
     setHidden((h) => [...h, c.id]);
     failed.current.add(c.id);
     playerRef.current?.hold();
-    setPrepared(undefined);
+    setPrepared([]);
     dispatchHistory({
       type: "filter",
       allowed: (x) => x.id !== c.id && allowed(x),
@@ -1143,6 +1148,8 @@ export default function App() {
             preload={
               position < history.length - 1 ? history[position + 1] : prepared
             }
+            lookahead={history[position + 2] ??
+              (position < history.length - 1 ? prepared : preparedQueue[1])}
             previousClip={position > 0 ? history[position - 1] : undefined}
             stopAtEnd={
               !!clip &&
@@ -1188,7 +1195,7 @@ export default function App() {
             onError={onError}
             onPreloadError={(bad) => {
               failed.current.add(bad.id);
-              if (prepared?.id === bad.id) setPrepared(pick(clips, clip));
+              setPrepared((queue) => prepareQueue(queue, clip, bad.id));
             }}
             onPlaying={() => {
               failures.current = 0;
@@ -1393,7 +1400,7 @@ export default function App() {
                     onChange={(e) => {
                       playerRef.current?.feedback("leave");
                       setPersonalized(e.target.checked);
-                      setPrepared(undefined);
+                      setPrepared([]);
                     }}
                   />{" "}
                   Подстраивать эфир под меня
@@ -1409,7 +1416,7 @@ export default function App() {
                       playerRef.current?.feedback("leave");
                       profile.current = {};
                       save("interests-v1", {});
-                      setPrepared(undefined);
+                      setPrepared([]);
                       setToast("Интересы сброшены");
                     }}
                   >

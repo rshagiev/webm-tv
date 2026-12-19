@@ -52,6 +52,14 @@ When no clip is selected, Player invalidates pending playback promises and pause
 The player warms at most one new neighbor once the active clip is playing and has at least 1.25 seconds ahead, or is buffered to its end. It still drops an unfinished speculative fetch when the active clip stalls. A freshly warmed video at time zero is promoted without seeking.
 Pointer motion only changes a CSS transform. On release the paused, muted outgoing video keeps its actual layer during the transition; the old canvas pixel copy is gone. The slot is reserved until the transition ends. Reduced-motion mode skips the animated handoff. Source resets still clear all slots immediately.
 
+The forward queue retains two ordered candidates. The second warms only after
+the first can play; it does not warm when the browser reports a slow connection
+or data saving. Moving forward consumes the head without reshuffling the tail.
+If the user skips before a first frame, the abandoned slot cancels its request
+while retaining the history entry for an explicit Back. On a playback stall,
+unfinished speculative activity is still dropped. No source sessions, access
+rules, or media-server limits were changed.
+
 ## Shared crawl queue
 
 `server/crawl-queue.ts` schedules full-thread reads independently of video counts in the opening post. Each board alternates never-read threads with due rechecks, ordered by discovery/read age. Catalog updates preserve the last successful read time and mark changed threads stale instead of resetting their history. Changed threads become eligible after one minute; unchanged threads after fifteen minutes. These are minimum intervals, not completion deadlines.
