@@ -1,10 +1,10 @@
-# WebM TV — self-hosted 2ch video player
+# WebM TV
 
-[Watch online](https://webmtv.b020207d.sslip.io) · [Hosting and operations](docs/hosting.md)
+**Turn 2ch threads into your own video feed.**
 
-[Русский](README.md) · [Releases](https://github.com/rshagiev/webm-tv/releases) · [Quick start](#quick-start) · [Watch on your phone](#watch-on-your-phone)
+[Watch online](https://webmtv.b020207d.sslip.io) · [Download](https://github.com/rshagiev/webm-tv/releases/latest) · [Quick start](#quick-start) · [Watch on your phone](#watch-on-your-phone) · [Русский](README.md)
 
-Random WebM and MP4 videos from 2ch.hk threads and replies. Choose the whole site, a board or a thread, then browse with keyboard controls or mobile swipes.
+A self-hosted WebM and MP4 player for 2ch.hk threads and replies. Browse a site, board or thread. Use the keyboard on desktop, swipe on your phone, and save local bookmarks. [Hosting and operations](docs/hosting.md)
 
 ![WebM TV: desktop interface and thread navigation](docs/images/desktop.png)
 
